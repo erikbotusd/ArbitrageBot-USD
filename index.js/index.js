@@ -1,138 +1,312 @@
 
 const CONFIG = {
-  capital: 10,
-  tradeAmount: 5,
-  feePerSide: 0.004,
-  slippagePerSide: 0.001,
-  minimumNetProfit: 0.0015,
-  intervalMs: 10000
+  capitalUSDT: 10,
+  tradeAmountUSDT: 5,
+
+  // Estimativas conservadoras: ajustar à taxa real da conta
+  feePerTrade: 0.001,
+  slippagePerTrade: 0.0005,
+
+  // Lucro líquido mínimo de 0,15%
+  minimumNetProfitPct: 0.0015,
+
+  intervalMs: 10000,
+  metadataRefreshMs: 6 * 60 * 60 * 1000,
+
+  quoteAsset: "USDT",
+  apiBase: "https://data-api.binance.vision"
 };
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const sleep = ms =>
+  new Promise(resolve => setTimeout(resolve, ms));
 
-async function getCoinbase() {
+let markets = [];
+let cycles = [];
+let lastMetadataUpdate = 0;
+
+async function api(path) {
   const response = await fetch(
-    "https://api.exchange.coinbase.com/products/BTC-USD/ticker"
+    CONFIG.apiBase + path,
+    { signal: AbortSignal.timeout(10000) }
   );
 
-  if (!response.ok) throw new Error("Coinbase HTTP " + response.status);
-
-  const data = await response.json();
-
-  return {
-    exchange: "Coinbase",
-    bid: Number(data.bid),
-    ask: Number(data.ask)
-  };
-}
-
-async function getKraken() {
-  const response = await fetch(
-    "https://api.kraken.com/0/public/Ticker?pair=XBTUSD"
-  );
-
-  if (!response.ok) throw new Error("Kraken HTTP " + response.status);
-
-  const data = await response.json();
-
-  if (data.error?.length) {
-    throw new Error(data.error.join(", "));
+  if (!response.ok) {
+    throw new Error("Binance HTTP " + response.status);
   }
 
-  const ticker = Object.values(data.result)[0];
-
-  return {
-    exchange: "Kraken",
-    bid: Number(ticker.b[0]),
-    ask: Number(ticker.a[0])
-  };
+  return response.json();
 }
 
-function analyze(a, b) {
-  const opportunities = [
-    { buy: a, sell: b },
-    { buy: b, sell: a }
-  ];
+// Carrega os mercados disponíveis na Binance Spot
+async function loadMarkets() {
+  console.log("Carregando mercados Binance Spot...");
 
-  for (const op of opportunities) {
-    const buyPrice = op.buy.ask;
-    const sellPrice = op.sell.bid;
+  const data = await api("/api/v3/exchangeInfo");
 
-    const grossSpread = (sellPrice - buyPrice) / buyPrice;
+  markets = data.symbols
+    .filter(s =>
+      s.status === "TRADING" &&
+      s.isSpotTradingAllowed === true
+    )
+    .map(s => ({
+      symbol: s.symbol,
+      base: s.baseAsset,
+      quote: s.quoteAsset
+    }));
 
-    const totalCosts =
-      CONFIG.feePerSide * 2 +
-      CONFIG.slippagePerSide * 2;
+  cycles = buildCycles(markets);
+  lastMetadataUpdate = Date.now();
 
-    const netSpread = grossSpread - totalCosts;
+  console.log("Mercados disponíveis:", markets.length);
+  console.log("Ciclos triangulares encontrados:", cycles.length);
+}
 
-    const quantity = CONFIG.tradeAmount / buyPrice;
-    const estimatedProfit =
-      (sellPrice - buyPrice) * quantity -
-      CONFIG.tradeAmount * totalCosts;
+// Monta todas as rotas de três conversões
+function buildCycles(list) {
+  const graph = new Map();
 
-    if (netSpread >= CONFIG.minimumNetProfit) {
-      return {
-        buy: op.buy.exchange,
-        sell: op.sell.exchange,
-        buyPrice,
-        sellPrice,
-        grossSpread,
-        netSpread,
-        estimatedProfit
-      };
+  function addEdge(asset, edge) {
+    if (!graph.has(asset)) graph.set(asset, []);
+    graph.get(asset).push(edge);
+  }
+
+  for (const market of list) {
+    // USDT -> BTC: compra BTC usando USDT
+    addEdge(market.quote, {
+      from: market.quote,
+      to: market.base,
+      symbol: market.symbol,
+      side: "BUY"
+    });
+
+    // BTC -> USDT: vende BTC por USDT
+    addEdge(market.base, {
+      from: market.base,
+      to: market.quote,
+      symbol: market.symbol,
+      side: "SELL"
+    });
+  }
+
+  const result = [];
+  const start = CONFIG.quoteAsset;
+  const firstEdges = graph.get(start) || [];
+
+  for (const first of firstEdges) {
+    const secondEdges = graph.get(first.to) || [];
+
+    for (const second of secondEdges) {
+      if (second.to === start || second.to === first.to) {
+        continue;
+      }
+
+      const thirdEdges = graph.get(second.to) || [];
+
+      for (const third of thirdEdges) {
+        if (third.to !== start) continue;
+
+        const symbols = [
+          first.symbol,
+          second.symbol,
+          third.symbol
+        ];
+
+        if (new Set(symbols).size !== 3) continue;
+
+        result.push({
+          assets: [
+            start,
+            first.to,
+            second.to,
+            start
+          ],
+          edges: [first, second, third]
+        });
+      }
     }
   }
 
-  return null;
+  return result;
 }
 
+// Obtém os preços de compra e venda de todos os pares
+async function getPrices() {
+  const data = await api("/api/v3/ticker/bookTicker");
+  const prices = new Map();
+
+  for (const item of data) {
+    prices.set(item.symbol, {
+      bid: Number(item.bidPrice),
+      ask: Number(item.askPrice),
+      bidQty: Number(item.bidQty),
+      askQty: Number(item.askQty)
+    });
+  }
+
+  return prices;
+}
+
+// Simula uma conversão respeitando o melhor preço disponível
+function convert(amount, edge, prices) {
+  const book = prices.get(edge.symbol);
+
+  if (!book || !Number.isFinite(amount) || amount <= 0) {
+    return null;
+  }
+
+  let output;
+
+  if (edge.side === "BUY") {
+    if (book.ask <= 0 || amount > book.ask * book.askQty) {
+      return null;
+    }
+
+    output = amount / book.ask;
+  } else {
+    if (book.bid <= 0 || amount > book.bidQty) {
+      return null;
+    }
+
+    output = amount * book.bid;
+  }
+
+  // Desconta comissão e margem de slippage
+  output *= (1 - CONFIG.feePerTrade);
+  output *= (1 - CONFIG.slippagePerTrade);
+
+  return output;
+}
+
+// Analisa um ciclo completo
+function analyzeCycle(cycle, prices) {
+  let amount = CONFIG.tradeAmountUSDT;
+  const initialAmount = amount;
+  const steps = [];
+
+  for (const edge of cycle.edges) {
+    const before = amount;
+
+    amount = convert(amount, edge, prices);
+
+    if (amount === null) return null;
+
+    steps.push({
+      pair: edge.symbol,
+      side: edge.side,
+      input: before,
+      output: amount
+    });
+  }
+
+  const profit = amount - initialAmount;
+  const netProfitPct = profit / initialAmount;
+
+  return {
+    route: cycle.assets.join(" → "),
+    steps,
+    initialAmount,
+    finalAmount: amount,
+    profit,
+    netProfitPct
+  };
+}
+
+// Procura a melhor oportunidade
 async function scan() {
   try {
-    const [coinbase, kraken] = await Promise.all([
-      getCoinbase(),
-      getKraken()
-    ]);
-
-    console.log("\n========== ARBITRAGEBOT USD ==========");
-    console.log("Horário:", new Date().toISOString());
-
-    console.log(
-      `Coinbase: compra $${coinbase.ask} | venda $${coinbase.bid}`
-    );
-
-    console.log(
-      `Kraken: compra $${kraken.ask} | venda $${kraken.bid}`
-    );
-
-    const opportunity = analyze(coinbase, kraken);
-
-    if (opportunity) {
-      console.log("OPORTUNIDADE DETECTADA!");
-      console.log("Comprar em:", opportunity.buy);
-      console.log("Vender em:", opportunity.sell);
-      console.log("Spread bruto:", (opportunity.grossSpread * 100).toFixed(3) + "%");
-      console.log("Spread líquido estimado:", (opportunity.netSpread * 100).toFixed(3) + "%");
-      console.log("Lucro estimado:", "$" + opportunity.estimatedProfit.toFixed(4));
-    } else {
-      console.log("Nenhuma oportunidade líquida encontrada.");
+    if (
+      Date.now() - lastMetadataUpdate >
+      CONFIG.metadataRefreshMs
+    ) {
+      await loadMarkets();
     }
 
-    console.log("Modo: SIMULAÇÃO - nenhuma ordem será enviada.");
+    const prices = await getPrices();
+    const opportunities = [];
+
+    for (const cycle of cycles) {
+      const result = analyzeCycle(cycle, prices);
+
+      if (
+        result &&
+        result.netProfitPct >= CONFIG.minimumNetProfitPct
+      ) {
+        opportunities.push(result);
+      }
+    }
+
+    opportunities.sort(
+      (a, b) => b.profit - a.profit
+    );
+
+    console.log("\n================================");
+    console.log("       ARBITRAGEBOT USD");
+    console.log("       BINANCE TRIANGULAR");
+    console.log("================================");
+
+    console.log("Horário:", new Date().toISOString());
+    console.log("Capital virtual: $", CONFIG.capitalUSDT);
+    console.log("Valor por ciclo: $", CONFIG.tradeAmountUSDT);
+    console.log("Ciclos analisados:", cycles.length);
+
+    if (opportunities.length > 0) {
+      const best = opportunities[0];
+
+      console.log("\nOPORTUNIDADE DETECTADA!");
+      console.log("Rota:", best.route);
+
+      for (let i = 0; i < best.steps.length; i++) {
+        const step = best.steps[i];
+
+        console.log(
+          `${i + 1}. ${step.side} ${step.pair}` +
+          ` | Entrada: ${step.input.toFixed(8)}` +
+          ` | Saída: ${step.output.toFixed(8)}`
+        );
+      }
+
+      console.log(
+        "Valor inicial: $" +
+        best.initialAmount.toFixed(6)
+      );
+
+      console.log(
+        "Valor final: $" +
+        best.finalAmount.toFixed(6)
+      );
+
+      console.log(
+        "Lucro líquido estimado: $" +
+        best.profit.toFixed(6)
+      );
+
+      console.log(
+        "Retorno líquido estimado: " +
+        (best.netProfitPct * 100).toFixed(4) + "%"
+      );
+
+      console.log(
+        "Outras oportunidades:", opportunities.length - 1
+      );
+    } else {
+      console.log(
+        "Nenhuma oportunidade acima do limite de lucro."
+      );
+    }
+
+    console.log(
+      "MODO: SIMULAÇÃO. Nenhuma ordem será enviada."
+    );
 
   } catch (error) {
-    console.log("Erro na consulta:", error.message);
+    console.log("Erro na análise:", error.message);
   }
 }
 
 async function main() {
-  console.log("==================================");
-  console.log("       ARBITRAGEBOT USD");
-  console.log("==================================");
-  console.log("Capital virtual: $" + CONFIG.capital);
-  console.log("Valor por simulação: $" + CONFIG.tradeAmount);
+  console.log("Iniciando ArbitrageBot-USD...");
+  console.log("Exchange: Binance Spot");
   console.log("Modo: SIMULAÇÃO");
-  console.log("Iniciando monitoramento...");
 
   while (true) {
     await scan();
@@ -140,4 +314,7 @@ async function main() {
   }
 }
 
-main();
+main().catch(error => {
+  console.error("Erro fatal:", error);
+  process.exit(1);
+});
