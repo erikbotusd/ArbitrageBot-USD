@@ -2,10 +2,10 @@
 {
   "name": "arbitragebot-usd",
   "version": "1.0.0",
-  "description": "Bot de monitoramento de arbitragem de criptomoedas",
-  "main": "index.js",
+  "description": "Bot de arbitragem triangular na Binance Spot",
+  "main": "index.js/index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js/index.js"
   },
   "engines": {
     "node": ">=20"
