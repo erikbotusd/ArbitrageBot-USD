@@ -1,7 +1,7 @@
 
 const CONFIG = {
   capitalUSDT: 10,
-  tradeAmountUSDT: 5,
+  tradeAmountUSDT: 300,
 
   // Estimativas conservadoras: ajustar à taxa real da conta
   feePerTrade: 0.001,
